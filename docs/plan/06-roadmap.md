@@ -258,3 +258,35 @@ Release process (per skeleton `package-release` skill):
 5. Review M1 with the user, then proceed to Phase 2.
 
 **No implementation code should be written before the user confirms plan/01–03 scope and the open decisions in §8; the research phase is complete and this is the contract.**
+
+---
+
+## 13. Adoption feedback backlog — NewFarm Phase 0 (2026-11-10)
+
+Source: first production integration (`D:\Herd\NewFarm`, Laravel 13.39 / Filament 5.11 / Livewire 4.4.8 /
+PHP 8.5), core `v0.1.0-alpha.5` + bridge `v0.1.0-alpha.6`. Phase 0 installed the packages with **zero
+model traits**; findings below come from the adoption study, not from a running cached workload.
+Priorities are the integrating app's opinion, not a release commitment.
+
+| # | Area | Issue | Why it matters | Suggested direction |
+| --- | --- | --- | --- | --- |
+| 1 | core | **Non-Filament pivot `attach/sync/detach` never invalidates.** The pivot goes through a plain query builder, so no model event and no version bump. The bridge only patches Filament `ActionCalled` paths. | Any app with service-layer pivot writes (our `SettlementService`, `HarvestService`, `SalesOrderService`) gets stale relation/`withCount` reads until TTL, with no signal. | Invalidate the pivot table (and both model tables) from a documented `Oomycache::flush([...])` call site, or expose a first-class `pivotWritten(Model, Model)` helper. |
+| 2 | core + docs | **Quiet writes: docs and skill claim more than the code does.** Quiet *updates/deletes/soft-deletes/touch* DO invalidate via the builder overrides, but quiet **inserts** (`insertQuietly`, `insertGetId`, `insertOrIgnore`) and model-level `increment/decrement` (which fires `updating`/`updated`, not `saved`) do not. | The skill's blanket "quiet/raw writes never invalidate" sends integrators hunting the wrong path, and the real holes are the ones that silently go stale. | Split the docs into a precise table: event/builder path → invalidates? yes/no. Add a regression test per row. |
+| 3 | core | **Raw `DB::table()` report/dashboard reads are not cacheable.** A real ERP keeps 12+ rolling-aggregate/dashboard queries on the query builder; none of them can use the package, and they are the ones that grow with data. | Half the measured "hot read" surface in our app is unreachable; the alternative is rewriting reporting SQL to Eloquent just to cache it. | Consider a `rememberQuery(string $key, int $ttl, Closure $query)` (or `DB::table()->cacheFor()`) API with explicit invalidation, so read-model SQL can opt in without an ORM rewrite. |
+| 4 | core | **Database-store warm-read overhead needs a deployment-host benchmark in the docs.** Measured locally: `array` 13.6 µs/op, `database` 179.8 µs/op (2 000 reads = 2 000 SELECTs), and *local* Redis slower still (296.6 µs/op on Windows). | On the database store every cache hit is itself a query; the package can add the DB traffic it is meant to remove. Integrators need this stated up front, with a host benchmark recipe. | Add a "choose your store" section with a one-command benchmark and a warning that `CACHE_STORE=database` must beat the query it replaces. |
+| 5 | bridge | **The bridge has no functional tests for its own invalidator/tenant resolver.** `tests/Feature/PluginTest.php` is the only test; the skill references four test files that do not exist in the repo. | The `ActionCalled` bridge and the fail-closed tenant resolver are the parts an integrator relies on for correctness, and they are the least proven. | Add bridge tests: bulk delete/restore, relation-manager attach/detach, `fetchSelectedRecords(false)` path, tenant fail-closed, and the studio gates (`can_view`/`can_purge`). |
+
+### Additional observations from the same integration
+
+- **One model update bumps the token twice** (builder update inside `performUpdate` with reason `update`,
+  then the `saved` event with reason `saved`). Harmless for correctness, duplicated work for event
+  listeners (we audit invalidations, so we saw two rows per write). Worth de-duplicating per request.
+- **The studio page hardcodes an English label and the `ERP` navigation group** with no config hook.
+  A non-English panel cannot localise it without subclassing the page (which then collides with the
+  plugin's own registration).
+- **`oomycache:bench` warm samples are in-process memoized** (`payload.memoize_per_request`), so
+  `warm_avg_app_queries = 0` does not include the cross-request store read; on the database store the
+  real per-hit cost is one `cache` SELECT. A `--cross-request`/`--no-memo` mode would make the number honest.
+- **Bench is unusable before the first trait exists** (`Model [X] is not cacheable`), which makes the
+  recommended "bench before adoption" step impossible in a Phase 0 that caches nothing. Suggest a
+  built-in throwaway model or a `--dry-run` that measures store round-trip only.

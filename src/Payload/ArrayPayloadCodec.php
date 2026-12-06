@@ -39,7 +39,10 @@ final class ArrayPayloadCodec implements PayloadCodec
 
         $data = json_decode(substr($payload, strlen(self::HEADER)), true, 512, JSON_THROW_ON_ERROR);
 
-        return $this->denormalize($data);
+        /** @var array<class-string<Model>, Model> $prototypes */
+        $prototypes = [];
+
+        return $this->denormalize($data, $prototypes);
     }
 
     private function normalize(mixed $value): mixed
@@ -83,7 +86,15 @@ final class ArrayPayloadCodec implements PayloadCodec
         return $value;
     }
 
-    private function denormalize(mixed $value): mixed
+    /**
+     * @param  array<class-string<Model>, Model>  $prototypes  One reusable instance per model class for this decode.
+     *
+     * Model construction is the dominant cost of a cached read (Laravel 13's
+     * constructor alone measures ~11 µs here). Calling newFromBuilder() on a
+     * shared prototype hydrates exactly like Eloquent's own Builder::hydrate()
+     * does: one construction per row instead of two.
+     */
+    private function denormalize(mixed $value, array &$prototypes): mixed
     {
         if (! is_array($value) || ! isset($value['__model']) && ! isset($value['__eloquent_collection']) && ! isset($value['__collection'])) {
             return $value;
@@ -97,15 +108,16 @@ final class ArrayPayloadCodec implements PayloadCodec
                 throw new UnexpectedValueException("Cached payload references an unknown model [{$class}].");
             }
 
-            /** @var Model $model */
-            $model = new $class;
-            $model = $model->newFromBuilder(
+            /** @var Model $prototype */
+            $prototype = $prototypes[$class] ??= new $class;
+
+            $model = $prototype->newFromBuilder(
                 is_array($value['attributes'] ?? null) ? $value['attributes'] : [],
                 $value['connection'] ?? null,
             );
 
             foreach ((array) ($value['relations'] ?? []) as $name => $relation) {
-                $model->setRelation((string) $name, $this->denormalize($relation));
+                $model->setRelation((string) $name, $this->denormalize($relation, $prototypes));
             }
 
             return $model;
@@ -113,7 +125,11 @@ final class ArrayPayloadCodec implements PayloadCodec
 
         if (isset($value['__eloquent_collection'])) {
             $collectionClass = $value['__eloquent_collection'];
-            $items = array_map(fn (mixed $item): mixed => $this->denormalize($item), (array) ($value['items'] ?? []));
+            $items = [];
+
+            foreach ((array) ($value['items'] ?? []) as $item) {
+                $items[] = $this->denormalize($item, $prototypes);
+            }
 
             // L2 allow-list: only instantiate a class that actually is an
             // Eloquent collection subclass. A forged/corrupt class name falls
@@ -128,6 +144,12 @@ final class ArrayPayloadCodec implements PayloadCodec
             return new EloquentCollection($items);
         }
 
-        return new Collection(array_map(fn (mixed $item): mixed => $this->denormalize($item), (array) ($value['__collection'] ?? [])));
+        $items = [];
+
+        foreach ((array) ($value['__collection'] ?? []) as $item) {
+            $items[] = $this->denormalize($item, $prototypes);
+        }
+
+        return new Collection($items);
     }
 }

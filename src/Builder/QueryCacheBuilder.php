@@ -21,10 +21,8 @@ use Illuminate\Support\Str;
 use Oomycache\Oomycache\Cache\QueryCacheEngine;
 use Oomycache\Oomycache\Concerns\HasQueryCache;
 use Oomycache\Oomycache\Exceptions\UnkeyableValueException;
-use Oomycache\Oomycache\Query\BaseQueryContext;
 use Oomycache\Oomycache\Query\DependencyRecorder;
 use Oomycache\Oomycache\Query\QueryContext;
-use Oomycache\Oomycache\Query\TableRecorder;
 use Stringable;
 use Throwable;
 
@@ -89,7 +87,9 @@ class QueryCacheBuilder extends Builder
         $base = parent::toBase();
 
         if ($base instanceof QueryCacheQueryBuilder) {
-            $base->setCacheContext($this->baseContext($base->tableRecorder()));
+            // Deferred: the pagination count context (and its per-model option
+            // array) is only built when getCountForPagination() actually runs.
+            $base->deferCacheContext($this->engine, $this->getModel());
         }
 
         return $base;
@@ -711,6 +711,25 @@ class QueryCacheBuilder extends Builder
             return $execute();
         }
 
+        // A pessimistic lock can never be cached; checking the flag here avoids
+        // compiling the statement (~14 µs) for a read that must bypass anyway.
+        if ($this->getQuery()->lock !== null) {
+            $this->engine->dispatchBypassedForModel($model::class, $intent, 'pessimistic-lock');
+
+            return $execute();
+        }
+
+        // Cheap pre-classification: a read that is already known to bypass
+        // (disabled package/model, transaction, console, explicit bypass, failed
+        // closed tenancy, disabled intent) must not pay for QueryContext::capture.
+        $reason = $this->engine->preflight($model, $intent);
+
+        if ($reason !== null) {
+            $this->engine->dispatchBypassedForModel($model::class, $intent, $reason);
+
+            return $execute();
+        }
+
         try {
             $context = QueryContext::capture(
                 $this,
@@ -760,22 +779,12 @@ class QueryCacheBuilder extends Builder
         return $this->applyAfterQueryCallbacks($builder->getModel()->newCollection($models));
     }
 
-    private function baseContext(TableRecorder $recorder): BaseQueryContext
-    {
-        return new BaseQueryContext(
-            $this->engine,
-            $this->getModel(),
-            $this->engine->optionsFor($this->getModel()::class),
-            $recorder,
-        );
-    }
-
     private function syncBaseContext(): void
     {
         $query = $this->getQuery();
 
         if ($query instanceof QueryCacheQueryBuilder) {
-            $query->setCacheContext($this->baseContext($query->tableRecorder()));
+            $query->deferCacheContext($this->engine, $this->getModel());
         }
     }
 

@@ -56,6 +56,14 @@ File store caveats:
   (`php artisan config:clear`) and deploy consistently.
 - Laravel's file store handles expiry on read; existing files are reclaimed by the store's own
   garbage collection. `oomycache:prune` only applies to the database store.
+- **Orphaned file-cache entries accumulate.** Version-token invalidation makes old payload keys
+  unreachable, and a file store never scans unread keys, so old files stay on disk. Schedule a
+  periodic clear of the dedicated OoMyCache file store, for example:
+  ```bash
+  php artisan cache:clear file
+  ```
+  Only do this when the `file` store is dedicated to OoMyCache; if the application also uses file cache,
+  clear only the package's prefix/directory instead. Monitor `storage/framework/cache/data` size.
 - Keep the file store on local disk, not a network mount, for predictable latency.
 
 ## Hostinger premium guidance

@@ -68,8 +68,15 @@ final class QueryContext
             throw new RuntimeException('Query cache builder has an unexpected base query builder.');
         }
 
+        // Resolve the model's table and connection once. Model::getTable()
+        // recomputes Str::snake(Str::pluralStudly(...)) on every call when the
+        // model does not declare `$table`, and Model::getConnection() walks the
+        // DatabaseManager and two config lookups each time.
+        $table = $model->getTable();
+        $connection = $model->getConnection();
+
         $eagerSignatures = [];
-        $tables = [$model->getTable()];
+        $tables = [$table];
 
         foreach ($scoped->getEagerLoads() as $name => $constraint) {
             [$relationTables, $signature] = EagerLoadResolver::resolve($model, $name, $constraint);
@@ -109,12 +116,22 @@ final class QueryContext
             }
         }
 
-        $dependencyTables = array_values(array_unique(array_filter($tables, static fn (mixed $table): bool => $table !== '')));
+        // De-duplicate while preserving first-seen order, without allocating
+        // two closures per read (array_filter + array_unique + array_values).
+        $seen = [];
+
+        foreach ($tables as $candidate) {
+            if ($candidate !== '') {
+                $seen[$candidate] = true;
+            }
+        }
+
+        $dependencyTables = array_keys($seen);
 
         return new self(
             modelClass: $model::class,
-            table: $model->getTable(),
-            connectionName: $model->getConnection()->getName(),
+            table: $table,
+            connectionName: $connection->getName(),
             sql: $base->toSql(),
             bindings: Fingerprint::canonicalizeBindings($base->getBindings()),
             columns: array_values(array_map(
@@ -126,7 +143,7 @@ final class QueryContext
             dependencyTables: $dependencyTables,
             streaming: (bool) ($extra['streaming'] ?? false),
             pessimisticLock: $base->lock !== null,
-            insideTransaction: $model->getConnection()->transactionLevel() > 0,
+            insideTransaction: $connection->transactionLevel() > 0,
             options: $options,
             ttlOverride: $extra['ttl'] ?? null,
             keySuffix: $extra['key_suffix'] ?? null,

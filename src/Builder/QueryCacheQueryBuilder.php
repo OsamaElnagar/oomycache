@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Oomycache\Oomycache\Builder;
 
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Query\Grammars\Grammar;
 use Illuminate\Database\Query\Processors\Processor;
+use Oomycache\Oomycache\Cache\QueryCacheEngine;
 use Oomycache\Oomycache\Query\BaseQueryContext;
 use Oomycache\Oomycache\Query\TableRecorder;
 
@@ -24,6 +26,16 @@ use Oomycache\Oomycache\Query\TableRecorder;
 class QueryCacheQueryBuilder extends QueryBuilder
 {
     private ?BaseQueryContext $cacheContext = null;
+
+    /**
+     * Deferred count context: Model::setModel()/toBase() run for every query,
+     * but only paginated reads ever request a count. Holding the engine and the
+     * model keeps that setup at two property writes instead of building a
+     * BaseQueryContext (and copying the resolved option array) each time.
+     */
+    private ?QueryCacheEngine $deferredEngine = null;
+
+    private ?Model $deferredModel = null;
 
     private TableRecorder $tableRecorder;
 
@@ -47,17 +59,32 @@ class QueryCacheQueryBuilder extends QueryBuilder
     public function setCacheContext(?BaseQueryContext $context): static
     {
         $this->cacheContext = $context;
+        $this->deferredEngine = null;
+        $this->deferredModel = null;
+
+        return $this;
+    }
+
+    /**
+     * Remember the engine/model needed for a pagination count without building
+     * the context yet. The context is created on first use and then memoized.
+     */
+    public function deferCacheContext(QueryCacheEngine $engine, Model $model): static
+    {
+        $this->cacheContext = null;
+        $this->deferredEngine = $engine;
+        $this->deferredModel = $model;
 
         return $this;
     }
 
     public function getCountForPagination($columns = ['*']): int
     {
-        if ($this->cacheContext === null) {
+        $context = $this->cacheContext ??= $this->buildDeferredContext();
+
+        if ($context === null) {
             return parent::getCountForPagination($columns);
         }
-
-        $context = $this->cacheContext;
 
         return $context->rememberCount(
             $this,
@@ -139,6 +166,20 @@ class QueryCacheQueryBuilder extends QueryBuilder
         $query->tableRecorder = $this->tableRecorder;
 
         return $query;
+    }
+
+    private function buildDeferredContext(): ?BaseQueryContext
+    {
+        if ($this->deferredEngine === null || $this->deferredModel === null) {
+            return null;
+        }
+
+        return new BaseQueryContext(
+            $this->deferredEngine,
+            $this->deferredModel,
+            $this->deferredEngine->optionsFor($this->deferredModel::class),
+            $this->tableRecorder,
+        );
     }
 
     private function recordSubQuery(mixed $query): void

@@ -18,6 +18,7 @@ use Oomycache\Oomycache\Concerns\HasQueryCache;
 use Oomycache\Oomycache\Contracts\PayloadCodec;
 use Oomycache\Oomycache\Contracts\QueryCacheable;
 use Oomycache\Oomycache\Contracts\TenantResolver;
+use Oomycache\Oomycache\Contracts\VersionSnapshotStore;
 use Oomycache\Oomycache\Contracts\VersionStore;
 use Oomycache\Oomycache\Events\QueryCacheBypassed;
 use Oomycache\Oomycache\Events\QueryCacheCleared;
@@ -48,6 +49,24 @@ final class QueryCacheEngine
 
     /** @var array<string, array<string, mixed>> */
     private array $optionsMemo = [];
+
+    /**
+     * Cacheability is a property of the class's trait/contract graph, which
+     * cannot change at runtime; only `cache.skip_models` can, and that is
+     * cleared through forgetOptions(). `class_uses_recursive()` is uncached in
+     * Laravel and costs ~3.4 µs, which this memo removes from every read.
+     *
+     * @var array<string, bool>
+     */
+    private array $cacheableMemo = [];
+
+    /**
+     * The resolver instance is kept so the container (and its config-driven
+     * binding closure, ~4.8 µs) is not consulted twice per read. resolve() is
+     * still called per query, so a resolver that reads the current panel or
+     * tenant keeps working.
+     */
+    private ?TenantResolver $tenantResolver = null;
 
     /** @var array<string, string> */
     private array $versionMemo = [];
@@ -86,10 +105,15 @@ final class QueryCacheEngine
 
     public function enabled(): bool
     {
-        return (bool) $this->config->get('oomycache.enabled', true);
+        return (bool) ($this->settings()['enabled'] ?? true);
     }
 
     public function isCacheableModel(string $class): bool
+    {
+        return $this->cacheableMemo[$class] ??= $this->resolveCacheableModel($class);
+    }
+
+    private function resolveCacheableModel(string $class): bool
     {
         if (! class_exists($class)) {
             return false;
@@ -165,16 +189,27 @@ final class QueryCacheEngine
     {
         if ($modelClass === null) {
             $this->optionsMemo = [];
+            $this->cacheableMemo = [];
 
             return;
         }
 
-        unset($this->optionsMemo[$modelClass]);
+        unset($this->optionsMemo[$modelClass], $this->cacheableMemo[$modelClass]);
     }
 
+    /**
+     * Authoritative classification for a captured query.
+     *
+     * The cheap subset is also available earlier through preflight() so a
+     * read that is certain to bypass never pays for context capture (SQL
+     * compilation) in the first place. This method remains the single source
+     * of truth and is called for every read that preflight() allowed.
+     */
     public function decide(QueryContext $context): CacheDecision
     {
-        if (! $this->enabled()) {
+        $settings = $this->settings();
+
+        if (! ($settings['enabled'] ?? true)) {
             return CacheDecision::deny('globally-disabled');
         }
 
@@ -196,11 +231,11 @@ final class QueryCacheEngine
             return CacheDecision::deny('pessimistic-lock');
         }
 
-        if ($context->insideTransaction && (bool) $this->config->get('oomycache.safety.skip_reads_in_transactions', true)) {
+        if ($context->insideTransaction && (bool) ($settings['safety']['skip_reads_in_transactions'] ?? true)) {
             return CacheDecision::deny('transaction');
         }
 
-        if ((bool) $this->config->get('oomycache.safety.skip_in_console', false) && running_in_console() && ! app()->runningUnitTests()) {
+        if ((bool) ($settings['safety']['skip_in_console'] ?? false) && running_in_console() && ! app()->runningUnitTests()) {
             return CacheDecision::deny('console');
         }
 
@@ -214,7 +249,7 @@ final class QueryCacheEngine
             return CacheDecision::deny($reason);
         }
 
-        if (! (bool) $this->config->get('oomycache.cache.search_terms', false) && $this->isSearchQuery($context->sql)) {
+        if (! (bool) ($settings['cache']['search_terms'] ?? false) && $this->isSearchQuery($context->sql)) {
             return CacheDecision::deny('search-query');
         }
 
@@ -225,6 +260,65 @@ final class QueryCacheEngine
         }
 
         return CacheDecision::allow();
+    }
+
+    /**
+     * Pre-classification that needs no compiled SQL.
+     *
+     * Returns the same deny reason decide() would return for the checks it
+     * covers, in the same precedence order, or null when the query still has to
+     * be captured and fully classified. `capture()` compiles the SQL statement
+     * (~14 µs) and canonicalises its bindings, so short-circuiting reads that
+     * are already known to bypass is the cheapest win on the read path: a
+     * bypassed read dropped from ~1.48 ms to ~1.35 ms in the bundled harness.
+     */
+    public function preflight(Model $model, string $intent): ?string
+    {
+        $settings = $this->settings();
+
+        if (! ($settings['enabled'] ?? true)) {
+            return 'globally-disabled';
+        }
+
+        if ($this->bypassDepth > 0) {
+            return 'explicit-bypass';
+        }
+
+        if ($this->tenantContext()->failClosed) {
+            return 'tenant-unresolved';
+        }
+
+        if ((bool) ($settings['safety']['skip_reads_in_transactions'] ?? true)
+            && $model->getConnection()->transactionLevel() > 0) {
+            return 'transaction';
+        }
+
+        if ((bool) ($settings['safety']['skip_in_console'] ?? false) && running_in_console() && ! app()->runningUnitTests()) {
+            return 'console';
+        }
+
+        $options = $this->optionsFor($model::class);
+
+        if (! ($options['enabled'] ?? true)) {
+            return 'model-disabled';
+        }
+
+        return $this->intentBypassReasonFor($intent, $options);
+    }
+
+    /**
+     * The whole `oomycache` config array in one lookup.
+     *
+     * Each dotted `Repository::get()` call costs ~1.45 µs (Arr::get explodes the
+     * key first) against ~0.30 µs for the array itself, and the read path reads
+     * a dozen keys. Values are still read fresh on every call, so runtime
+     * config changes keep taking effect immediately.
+     *
+     * @return array<string, mixed>
+     */
+    private function settings(): array
+    {
+        return (array) $this->config->get('oomycache', []);
     }
 
     public function remember(QueryContext $context, Closure $execute): mixed
@@ -527,8 +621,12 @@ final class QueryCacheEngine
             return $execute();
         }
 
-        if ((bool) $this->config->get('oomycache.safety.skip_reads_in_transactions', true)
-            && $model->getConnection()->transactionLevel() > 0) {
+        $settings = $this->settings();
+        $connection = $model->getConnection();
+        $connectionName = $connection->getName();
+
+        if ((bool) ($settings['safety']['skip_reads_in_transactions'] ?? true)
+            && $connection->transactionLevel() > 0) {
             return $execute();
         }
 
@@ -540,20 +638,21 @@ final class QueryCacheEngine
             return $execute();
         }
 
-        if (! (bool) $this->config->get('oomycache.cache.search_terms', false) && $this->isSearchQuery($sql)) {
+        if (! (bool) ($settings['cache']['search_terms'] ?? false) && $this->isSearchQuery($sql)) {
             return $execute();
         }
 
         try {
             $tables = array_values(array_unique(array_merge([$model->getTable()], $context->recorder()->tables())));
+            $snapshot = $this->versionSnapshot($tables, $connectionName);
             $key = $this->composeKey(Fingerprint::hash([
                 'v' => 1,
                 'model' => $model::class,
-                'connection' => $model->getConnection()->getName(),
+                'connection' => $connectionName,
                 'sql' => $sql,
                 'bindings' => Fingerprint::canonicalizeBindings($builder->getBindings()),
-                'tables' => $this->versionVector($tables, $model->getConnection()->getName()),
-                'global' => $this->globalVersion(),
+                'tables' => $snapshot['tables'],
+                'global' => $snapshot['global'],
                 'tenant' => $tenant->segments(),
                 'intent' => 'base-count',
             ]), $tenant->segments());
@@ -567,7 +666,7 @@ final class QueryCacheEngine
         $pseudo = new QueryContext(
             modelClass: $model::class,
             table: $model->getTable(),
-            connectionName: $model->getConnection()->getName(),
+            connectionName: $connectionName,
             sql: $sql,
             bindings: [],
             columns: ['*'],
@@ -638,10 +737,12 @@ final class QueryCacheEngine
 
         $this->requestMemo = [];
 
+        $settings = $this->settings();
+
         if ($this->enabled()
             && ! $this->dispatchingInvalidation
-            && (bool) $this->config->get('oomycache.events.enabled', true)
-            && (bool) $this->config->get('oomycache.events.invalidations', true)
+            && (bool) ($settings['events']['enabled'] ?? true)
+            && (bool) ($settings['events']['invalidations'] ?? true)
             && $this->shouldDispatchInvalidation($table, $connection, $reason)) {
             $this->dispatchingInvalidation = true;
 
@@ -665,7 +766,7 @@ final class QueryCacheEngine
     {
         $key = ($connection ?? 'default').'|'.$table;
         $now = microtime(true);
-        $windowMs = max(0, (int) $this->config->get('oomycache.cache.invalidation_dedupe_ms', 100));
+        $windowMs = max(0, (int) ($this->settings()['cache']['invalidation_dedupe_ms'] ?? 100));
         $window = $windowMs / 1000;
         $previous = $this->lastInvalidationEvents[$key] ?? null;
 
@@ -778,8 +879,15 @@ final class QueryCacheEngine
         $this->requestMemo = [];
         $this->versionMemo = [];
         $this->optionsMemo = [];
+        $this->cacheableMemo = [];
+        $this->tenantResolver = null;
         $this->globalToken = null;
         $this->lastInvalidationEvents = [];
+
+        // One CacheManager::store() lookup per request (~1 µs) so a long-lived
+        // worker that changes `oomycache.store` at runtime cannot keep reading
+        // and writing the previously configured store.
+        $this->repository = null;
     }
 
     public function clear(): void
@@ -789,9 +897,11 @@ final class QueryCacheEngine
         $this->versionMemo = [];
         $this->requestMemo = [];
 
+        $settings = $this->settings();
+
         if ($this->enabled()
-            && (bool) $this->config->get('oomycache.events.enabled', true)
-            && (bool) $this->config->get('oomycache.events.invalidations', true)) {
+            && (bool) ($settings['events']['enabled'] ?? true)
+            && (bool) ($settings['events']['invalidations'] ?? true)) {
             $this->dispatcher()->dispatch(new QueryCacheCleared);
         }
     }
@@ -934,7 +1044,7 @@ final class QueryCacheEngine
      */
     public function dispatchBypassedForModel(string $modelClass, string $intent, string $reason): void
     {
-        if (! (bool) $this->config->get('oomycache.events.enabled', true)) {
+        if (! (bool) ($this->settings()['events']['enabled'] ?? true)) {
             return;
         }
 
@@ -943,27 +1053,30 @@ final class QueryCacheEngine
 
     private function intentBypassReason(QueryContext $context): ?string
     {
-        $single = ['first', 'firstOrFail', 'find', 'findMany', 'sole'];
-        $aggregates = ['count', 'exists', 'doesntExist', 'sum', 'avg', 'min', 'max'];
-        $pagination = ['paginate', 'simplePaginate', 'cursorPaginate'];
-        $valueLike = ['pluck', 'value'];
+        return $this->intentBypassReasonFor($context->intent, $context->options);
+    }
 
-        return match (true) {
-            in_array($context->intent, $single, true) && ! ($context->options['cache_single_records'] ?? true) => 'single-disabled',
-            in_array($context->intent, $aggregates, true) && ! ($context->options['cache_aggregates'] ?? true) => 'aggregates-disabled',
-            in_array($context->intent, $pagination, true) && ! ($context->options['cache_pagination'] ?? true) => 'pagination-disabled',
-            in_array($context->intent, $valueLike, true) && ! ($context->options['cache_value_and_pluck'] ?? true) => 'value-disabled',
-            $context->intent === 'get' && ! ($context->options['cache_reads'] ?? true) => 'reads-disabled',
+    /**
+     * @param  array<string, mixed>  $options
+     */
+    private function intentBypassReasonFor(string $intent, array $options): ?string
+    {
+        return match ($intent) {
+            'first', 'firstOrFail', 'find', 'findMany', 'sole' => ($options['cache_single_records'] ?? true) ? null : 'single-disabled',
+            'count', 'exists', 'doesntExist', 'sum', 'avg', 'min', 'max' => ($options['cache_aggregates'] ?? true) ? null : 'aggregates-disabled',
+            'paginate', 'simplePaginate', 'cursorPaginate' => ($options['cache_pagination'] ?? true) ? null : 'pagination-disabled',
+            'pluck', 'value' => ($options['cache_value_and_pluck'] ?? true) ? null : 'value-disabled',
+            'get' => ($options['cache_reads'] ?? true) ? null : 'reads-disabled',
             default => null,
         };
     }
 
     private function isSearchQuery(string $sql): bool
     {
-        $sql = strtolower($sql);
-
+        // stripos() avoids lowercasing (allocating) the whole statement, which
+        // a strtolower()+str_contains() pair did on every read.
         foreach ([' like ', ' ilike ', ' regexp ', ' match '] as $needle) {
-            if (str_contains($sql, $needle)) {
+            if (stripos($sql, $needle) !== false) {
                 return true;
             }
         }
@@ -973,13 +1086,12 @@ final class QueryCacheEngine
 
     private function tenantContext(): TenantContext
     {
-        return $this->container->make(TenantResolver::class)->resolve();
+        return ($this->tenantResolver ??= $this->container->make(TenantResolver::class))->resolve();
     }
 
     private function buildKey(QueryContext $context): string
     {
-        $global = $this->globalVersion();
-        $versions = $this->versionVector($context->dependencyTables, $context->connectionName);
+        $snapshot = $this->versionSnapshot($context->dependencyTables, $context->connectionName);
         $tenant = $this->tenantContext();
 
         return $this->composeKey(Fingerprint::hash([
@@ -990,8 +1102,8 @@ final class QueryCacheEngine
             'bindings' => $context->bindings,
             'columns' => $context->columns,
             'eager' => $context->eagerLoadSignatures,
-            'tables' => $versions,
-            'global' => $global,
+            'tables' => $snapshot['tables'],
+            'global' => $snapshot['global'],
             'tenant' => $tenant->segments(),
             'intent' => $context->intent,
             'pagination' => $context->pagination,
@@ -1004,13 +1116,15 @@ final class QueryCacheEngine
      */
     private function buildRawKey(array $tables, string $key, ?string $connection, TenantContext $tenant): string
     {
+        $snapshot = $this->versionSnapshot($tables, $connection);
+
         return $this->composeKey(Fingerprint::hash([
             'v' => 1,
             'kind' => 'raw-query',
             'key' => $key,
             'connection' => $connection,
-            'tables' => $this->versionVector($tables, $connection),
-            'global' => $this->globalVersion(),
+            'tables' => $snapshot['tables'],
+            'global' => $snapshot['global'],
             'tenant' => $tenant->segments(),
         ]), $tenant->segments());
     }
@@ -1032,25 +1146,65 @@ final class QueryCacheEngine
     }
 
     /**
+     * Resolve the global token and every dependency-table token together.
+     *
+     * The memo is consulted first, so a read whose tokens are already known for
+     * this request costs no store call at all. Otherwise they come back from one
+     * store round-trip: on the database store each token used to be its own
+     * SELECT, so a first warm read paid two cache-table statements for tokens
+     * plus one for the payload.
+     *
      * @param  list<string>  $tables
-     * @return array<string, string>
+     * @return array{global: string, tables: array<string, string>}
      */
-    private function versionVector(array $tables, ?string $connection): array
+    private function versionSnapshot(array $tables, ?string $connection): array
     {
-        $versions = [];
+        $tables = array_values(array_unique($tables));
+        $missing = [];
 
-        foreach (array_unique($tables) as $table) {
-            $versions[$table] = $this->tableVersion($table, $connection);
+        foreach ($tables as $table) {
+            if (! array_key_exists($this->versionCacheKey($table, $connection), $this->versionMemo)) {
+                $missing[] = $table;
+            }
         }
 
-        return $versions;
+        if ($this->globalToken === null || $missing !== []) {
+            $snapshot = $this->readVersionSnapshot($missing, $connection);
+            $this->globalToken ??= $snapshot['global'];
+
+            foreach ($snapshot['tables'] as $table => $token) {
+                $this->versionMemo[$this->versionCacheKey($table, $connection)] = $token;
+            }
+        }
+
+        $versions = [];
+
+        foreach ($tables as $table) {
+            $versions[$table] = $this->versionMemo[$this->versionCacheKey($table, $connection)];
+        }
+
+        return ['global' => $this->globalVersion(), 'tables' => $versions];
     }
 
-    private function tableVersion(string $table, ?string $connection): string
+    /**
+     * @param  list<string>  $tables
+     * @return array{global: string, tables: array<string, string>}
+     */
+    private function readVersionSnapshot(array $tables, ?string $connection): array
     {
-        $memoKey = $this->versionCacheKey($table, $connection);
+        if ($this->versions instanceof VersionSnapshotStore) {
+            return $this->versions->snapshot($tables, $connection);
+        }
 
-        return $this->versionMemo[$memoKey] ??= $this->versions->get($table, $connection);
+        // A custom VersionStore without the batched read: same tokens, one call
+        // per token (the cost before the batched path existed).
+        $versions = [];
+
+        foreach ($tables as $table) {
+            $versions[$table] = $this->versions->get($table, $connection);
+        }
+
+        return ['global' => $this->versions->global(), 'tables' => $versions];
     }
 
     private function versionCacheKey(string $table, ?string $connection): string
@@ -1068,7 +1222,8 @@ final class QueryCacheEngine
      */
     private function composeKey(string $hash, array $segments = []): string
     {
-        $prefix = (string) $this->config->get('oomycache.prefix', 'oomycache');
+        $settings = $this->settings();
+        $prefix = (string) ($settings['prefix'] ?? 'oomycache');
 
         if (strlen($prefix) > 24) {
             $prefix = substr($prefix, 0, 24);
@@ -1076,7 +1231,7 @@ final class QueryCacheEngine
 
         $tenant = $segments === [] ? 'none' : substr(hash('xxh128', serialize($segments)), 0, 8);
 
-        return $prefix.':'.(string) $this->config->get('oomycache.version', '1').':'.$tenant.':'.$hash;
+        return $prefix.':'.(string) ($settings['version'] ?? '1').':'.$tenant.':'.$hash;
     }
 
     private function resolveTtl(QueryContext $context): int
@@ -1115,7 +1270,7 @@ final class QueryCacheEngine
 
     private function memoEnabled(): bool
     {
-        return (bool) $this->config->get('oomycache.payload.memoize_per_request', true);
+        return (bool) ($this->settings()['payload']['memoize_per_request'] ?? true);
     }
 
     private function isEmptyResult(mixed $value): bool
@@ -1146,39 +1301,45 @@ final class QueryCacheEngine
 
     private function dispatchRawHit(string $key): void
     {
-        if ((bool) $this->config->get('oomycache.events.enabled', true)
-            && (bool) $this->config->get('oomycache.events.hits', true)) {
+        $events = $this->settings()['events'] ?? [];
+
+        if ((bool) ($events['enabled'] ?? true) && (bool) ($events['hits'] ?? true)) {
             $this->dispatcher()->dispatch(new QueryCacheHit('raw-query', 'raw', $key));
         }
     }
 
     private function dispatchRawMissed(string $key, string $reason): void
     {
-        if ((bool) $this->config->get('oomycache.events.enabled', true)
-            && (bool) $this->config->get('oomycache.events.misses', true)) {
+        $events = $this->settings()['events'] ?? [];
+
+        if ((bool) ($events['enabled'] ?? true) && (bool) ($events['misses'] ?? true)) {
             $this->dispatcher()->dispatch(new QueryCacheMissed('raw-query', 'raw', $key, $reason));
         }
     }
 
     private function dispatchRawBypassed(string $reason): void
     {
-        if ((bool) $this->config->get('oomycache.events.enabled', true) && (bool) $this->config->get('oomycache.events.bypasses', true)) {
+        $events = $this->settings()['events'] ?? [];
+
+        if ((bool) ($events['enabled'] ?? true) && (bool) ($events['bypasses'] ?? true)) {
             $this->dispatcher()->dispatch(new QueryCacheBypassed('raw-query', 'raw', $reason));
         }
     }
 
     private function dispatchHit(QueryContext $context, string $key): void
     {
-        if ((bool) $this->config->get('oomycache.events.enabled', true)
-            && (bool) $this->config->get('oomycache.events.hits', true)) {
+        $events = $this->settings()['events'] ?? [];
+
+        if ((bool) ($events['enabled'] ?? true) && (bool) ($events['hits'] ?? true)) {
             $this->dispatcher()->dispatch(new QueryCacheHit($context->modelClass, $context->intent, $key));
         }
     }
 
     private function dispatchMissed(QueryContext $context, string $key, string $reason): void
     {
-        if ((bool) $this->config->get('oomycache.events.enabled', true)
-            && (bool) $this->config->get('oomycache.events.misses', true)) {
+        $events = $this->settings()['events'] ?? [];
+
+        if ((bool) ($events['enabled'] ?? true) && (bool) ($events['misses'] ?? true)) {
             $this->dispatcher()->dispatch(new QueryCacheMissed($context->modelClass, $context->intent, $key, $reason));
         }
     }

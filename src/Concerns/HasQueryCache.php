@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Model;
 use Oomycache\Oomycache\Builder\QueryCacheBuilder;
 use Oomycache\Oomycache\Builder\QueryCacheQueryBuilder;
 use Oomycache\Oomycache\Cache\QueryCacheEngine;
+use Oomycache\Oomycache\Invalidation\InvalidationManager;
 use Oomycache\Oomycache\Relations\CachingBelongsToMany;
 use Oomycache\Oomycache\Relations\CachingMorphToMany;
 
@@ -21,6 +22,22 @@ use Oomycache\Oomycache\Relations\CachingMorphToMany;
  */
 trait HasQueryCache
 {
+    /**
+     * Wire this model to its write events once, when Eloquent boots it.
+     *
+     * Concrete per-class listeners keep the invalidator off the dispatcher's
+     * wildcard path, which every model event in the application otherwise pays
+     * for — including the `retrieved` event fired once per hydrated row.
+     *
+     * Static on purpose: the class is recorded even when the container is not
+     * ready yet (or when a second app in this process never boots the model
+     * again), and InvalidationManager::register() wires the record later.
+     */
+    public static function bootHasQueryCache(): void
+    {
+        InvalidationManager::remember(static::class);
+    }
+
     /**
      * Per-model overrides merged over the package config.
      *

@@ -1,5 +1,69 @@
 # Release Notes
 
+## 0.2.0 - 2026-12-06
+
+Performance release. Cache keys, version-token values and config keys are unchanged, so upgrading
+invalidates nothing and needs no migration. The measurements behind each row are in
+[`docs/implementation/benchmark-and-launch.md`](docs/implementation/benchmark-and-launch.md) §3a.
+
+### Added
+
+- `Contracts\VersionSnapshotStore` — an optional capability on top of `VersionStore` that resolves the
+  global token plus any number of table tokens in **one** store round-trip:
+  `snapshot(array $tables, ?string $connection = null): array{global: string, tables: array<string, string>}`.
+  `CacheVersionStore` implements it and its `get()`/`global()` reuse the same batched reader. A custom
+  `VersionStore` that does not implement it keeps working unchanged: the engine falls back to one read
+  per token.
+
+### Changed
+
+- **Invalidation is wired per cacheable model instead of through one `eloquent.*` wildcard.** Four
+  concrete listeners (`saved`, `deleted`, `restored`, `forceDeleted`) are registered for each model
+  class that boots with `HasQueryCache`. Observable consequences: `eloquent.retrieved: <Model>` no
+  longer has a package listener, and a write to a model without the trait (or listed in
+  `oomycache.cache.skip_models`) no longer bumps a table version token and therefore no longer
+  dispatches `QueryCacheInvalidated`. Dispatching `retrieved` costs
+  924.8 → 754.3 ns per hydrated row (50 rows: 46.2 → 37.7 µs), and the write path no longer calls
+  `class_uses_recursive()` per event.
+- Version tokens are resolved once per request. The global token and each dependency-table token are
+  memoized, and `CacheVersionStore` reads them together through a single `getMultiple()`: the
+  database store's **first warm read drops from 3 cache-table statements to 2** (one multi-key token
+  read, one payload), later reads in the same request cost none, and a token bump still clears the
+  affected memo entry so a write never yields a stale key.
+- Per-request memoization of `isCacheableModel()`, tenant resolution and the option set, all
+  invalidated by `forgetOptions()` / `resetRuntimeState()`. Three reads used to resolve `TenantResolver`
+  six times and now resolve it once.
+- `QueryContext::capture()` resolves the model's table and connection once instead of twice.
+- The paginator count context is built only when a count is actually requested.
+- Payload decoding reuses one prototype model per class for the whole decode instead of building one
+  per item: a 5-row payload now constructs 6 models, down from 10.
+- Reads that cannot be cached (explicit bypass, `oomycache.enabled = false`, `cache.reads = false`,
+  pessimistic locks, transaction bypass) take a preflight fast path that skips context capture, so the
+  statement is compiled once instead of twice.
+
+### Fixed
+
+- Invalidation no longer goes silent when the event dispatcher is replaced. Testbench builds a new
+  application per test while Eloquent's `$booted` map is static, so the trait boot hook may not run
+  again; `InvalidationManager` now keeps a class registry (`remember()` / `register()` / `listenFor()`)
+  and can re-wire itself to the live dispatcher.
+
+### Documentation
+
+- `docs/implementation/benchmark-and-launch.md` gained a hot-path section with the measured before/after
+  table and an explicit list of what is still expensive (`Query::toSql()` at 14,080–15,707 ns per hit,
+  `CacheStats::record()`'s three store operations when stats are enabled, framework hydration at
+  11.5–12.1 µs per model).
+- `docs/implementation/config-reference.md` documents which state the per-request memo holds and what
+  invalidates it.
+
+### Maintenance
+
+- `composer analyse` and `composer test:types` pass `memory_limit=1G`, so PHPStan and Pest type coverage
+  run under the default 128 MB CLI limit.
+- `tests/Bench/` holds the measurement harness (`vendor/bin/pest tests/Bench`), excluded from
+  `phpunit.xml.dist` so it never gates CI or a release.
+
 ## 0.1.8 - 2026-11-17
 
 ### Fixed

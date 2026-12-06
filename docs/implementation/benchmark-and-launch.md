@@ -54,8 +54,12 @@ Raw Product output:
 Notes:
 - Timings vary with OS cache/opcache; an earlier run measured Product cold 41.4 ms / warm 20.3 ms on a
   cold PHP opcache. The invariant that matters is **0 application queries** for warm reads.
-- On the database store, each warm read costs 2 cache-table queries (payload + version token). Redis/file
-  stores remove that overhead; use Redis in production for the best latency.
+- On the database store, the **first** warm read of a request costs **2** cache-table queries
+  (`tests/Bench/StoreStatementsProbeTest.php`): one multi-key read for the global and table version
+  tokens together, and one for the payload. It was 3 until the two token reads were batched behind
+  `VersionSnapshotStore::snapshot()`. Both tokens are memoized for the rest of the process, so a second
+  read of the same key in the same request costs 0 statements and a read of another key costs 1
+  (payload only). Redis/file stores remove this overhead; use Redis in production for the best latency.
 - The live Filament page is heavier than raw model queries: `/admin/products` renders ~508 KB HTML in
   ≈0.50–0.70 s warm vs ≈0.77 s cold (EnvKit; dumps capture varies ±0.15 s). The automated
   `test('ProductResource warm page', …)` asserts **0 ERP-table queries** for that render.
@@ -84,6 +88,149 @@ Ops expectations:
 - **File store**: prune refuses (recommends `vectorial1024/laravel-cache-evict`); TTL expiry is Laravel's job.
 - **Long workers/Octane**: `QueryCacheEngine::forgetOptions()` re-reads config; version tokens are
   re-resolved per request/query when changed elsewhere.
+
+## 3a. Hot-path measurement (2026-12-04)
+
+Package-level measurement of the code path behind every cached read. This is a *different* measurement
+from §2: no application, no network, SQLite in-memory, array cache store, so it isolates the package's
+own CPU cost instead of end-to-end latency.
+
+Environment: PHP 8.5.13 (CLI, `opcache.enable_cli=0`, JIT off), Laravel 13.40.0, SQLite `:memory:`,
+array cache store. Host: this workstation (x86-64 Linux).
+
+Reproduce:
+
+```bash
+cd packages/OoMyCache
+vendor/bin/pest tests/Bench        # writes build/bench/*.json (ignored by git)
+vendor/bin/pest tests/Bench/StoreMatrixProbeTest.php   # build/bench/store-{array,file,database}.json
+vendor/bin/pest tests/Bench/EventTaxProbeTest.php      # build/bench/event-tax.json
+```
+
+`tests/Bench` is deliberately outside the `phpunit.xml.dist` test suites, so `composer test` stays fast;
+run it explicitly. No sampling profiler (xdebug, excimer, spx, perf) is installed on this host, so every
+figure below comes from targeted `hrtime()` instrumentation; per-phase probes are in `tests/Bench`.
+
+### Before/after (same harness, same PHP flags, same machine)
+
+| Operation | Before | After | Δ | How it is proven |
+| --- | --- | --- | --- | --- |
+| `isCacheableModel()` | 5,735 ns | **73 ns** | −98.7% | memo; `class_uses_recursive()` costs 3,434 ns |
+| `QueryContext::capture()` | 49,108 ns | **39,401 ns** | −19.8% | 2 → 1 `getTable()`, 2 → 1 `getConnection()` |
+| Payload decode, 50 models / 12.5 KB | 2,219,964 ns | **1,535,794 ns** | −30.8% | 10 → 6 model constructions for 5 rows |
+| 50-row cache hit, fresh request | 2,615,749 ns | **1,941,743 ns** | −25.8% | end to end through `->get()` |
+| Repeat identical query in one request | 199,992 ns | **140,856 ns** | −29.6% | request memo path |
+| Cache miss (50 rows) | 1,940,002 ns | 1,843,724 ns | −5.0% | end to end |
+| Bypassed read (`withoutQueryCache()`) | 1,483,323 ns | 1,388,790 ns | −6.4% | 2 → 1 SQL compilation |
+| `flushTable()` | 29,253 ns | 23,108 ns | −21.0% | single config-array lookup |
+| `flushModelAfterWrite()` | 34,130 ns | 30,128 ns | −11.7% | idem |
+| `dontCache()->get()` (control, code unchanged) | 1,354,454 ns | 1,432,064 ns | +5.7% | run-to-run drift |
+
+The control row moved +5.7% between the two runs, so treat single-digit deltas as noise. Normalised
+against that control, a bypassed read carried **+128,869 ns** of package overhead before the change and
+carries **−43,274 ns** (i.e. no measurable overhead) after it.
+
+Single-process A/B of the payload hydrate strategy (`tests/Bench/DecodeAbProbeTest.php`) removes the
+run-to-run drift: hydrating 50 rows from an already-decoded array costs **1,823,728 ns → 1,222,070 ns
+(−33%, −602 µs)**; a full `decode()` of the same payload is 1,363,310 ns, of which `json_decode()` is
+127,637 ns.
+
+The bypass row is the one place where the wall-clock table is weaker than the mechanism: the control
+moved 12% across three runs of unchanged code, so "bypassed read" and "`dontCache()` control" are
+indistinguishable at this resolution (±60 µs on a ~1.3 ms query). The authoritative evidence for that
+fix is the deterministic compile count (2 → 1), not the millisecond figure.
+
+### Store cost matrix (measured)
+
+Same harness, opcache on (`-d opcache.enable_cli=1`), one 8 KiB payload, one seeded row, 50-row read
+path, `tests/Bench/StoreMatrixProbeTest.php`:
+
+| Store | `version_get` | `version_bump` | payload get (8 KiB hit) | cold cached read, 1 row | statements per first warm read |
+| --- | --- | --- | --- | --- | --- |
+| array | 9,162 ns | 10,723 ns | 5,642 ns | **289,128 ns** | 0 |
+| file | 50,731 ns | 58,112 ns | 38,692 ns | **417,155 ns** | 0 |
+| database | 99,788 ns | 99,318 ns | 93,257 ns | **657,813 ns** | **2** |
+
+Three things this pins down:
+
+- **The fixed cost of a cold cached read is ~290 µs, plus ~32 µs per hydrated row** (array store). The
+  per-row term matches the 50-row hit above: 290 + 50 × 32 ≈ 1,850 µs. Anything that does not reduce the
+  fixed term has a ceiling of a few percent on a hit.
+- **The database store added ~370 µs per first warm read** when that was three sequential `SELECT`s on
+  the cache table (global token, table token, payload) at ~95–100 µs each. The token reads are now one
+  `getMultiple()`: an interleaved A/B of the exact operation on a later, heavily loaded run measured
+  **681 µs → 429 µs per token-read pair minimum** (median 784 → 525 µs, −33%), and a store-level A/B
+  measured two single-key `get()`s at 579 µs vs one two-key `getMultiple()` at 383 µs (minimum). The
+  absolute numbers on that run are ~3× the quiet-host row above (one single-key `get()` cost 290 µs vs
+  ~95 µs), so read the ratios, not the values.
+- **`version_get` is not free even on the array store** (9.2 µs): it does two dotted `config->get()`
+  calls (~1.45 µs each) plus a store round-trip and an `xxh128` key hash. It is memoized per request, so
+  it is paid once per table per request, not per query.
+
+**Missing from this host:** Redis and Memcached. The `redis-server` binary is present but neither
+`ext-redis` nor `predis` is installed, and `composer require --dev predis/predis` fails here on a
+platform requirement (`ext-iconv` missing from this PHP build). Obtain the numbers with:
+
+```bash
+OOMYCACHE_TEST_DRIVER=redis vendor/bin/pest tests/Bench/StoreMatrixProbeTest.php   # needs ext-redis
+```
+
+Redis functional coverage is not missing — `tests/Feature/RealCacheDriverTest.php` has a live lane for
+it, gated on `OOMYCACHE_TEST_DRIVER=redis`.
+
+### Deterministic assertions (no wall-clock dependence)
+
+These run inside `composer test` (`tests/Feature/HotPathTest.php`) and assert the *mechanism*, not the
+timing:
+
+| Assertion | Before | After |
+| --- | --- | --- |
+| SQL compilations per bypassed read | 2 | **1** |
+| SQL compilations per cacheable read (miss / hit) | 2 / 1 | 2 / 1 |
+| `getTable()` lookups per `QueryContext::capture()` | 2 | **1** |
+| Cache-table statements per first warm read (database store) | 3 | **2** |
+| Model constructions per 5-row payload decode | 10 | **6** |
+| Container resolutions of `TenantResolver` per 3 reads | 6 | **1** |
+| Listeners resolving `eloquent.retrieved: Model` | 1 (`eloquent.*`) | **0** |
+| Concrete write listeners per cacheable model | 4 | 4 |
+| Token bumps for a save of a non-cacheable model | 1 | **0** |
+| Token bumps for a save of a `cache.skip_models` model | 1 | **0** |
+
+### What is still expensive (measured, not changed)
+
+| Operation | Cost | Where |
+| --- | --- | --- |
+| `Query::toSql()` — grammar compile for the cache key | **14,080–15,707 ns** | single most expensive op per hit |
+| Model hydration (framework) | 11.5–12.1 µs **per model construction** | Laravel 13.40 `Model::__construct` |
+| `Model::query()` with the trait vs plain | +4.4 µs (declared `$table`) / +12.6 µs (inferred) | `setModel()` + 2–3 `getTable()` calls |
+| `CacheVersionStore::get()` | 9,162 ns (array) / 99,788 ns (database) | memoized per request |
+| Database cache store, first warm read | **2 sequential `SELECT`s** | batched token read (`getMultiple()`), payload |
+| `CacheStats::record()` | 39,046 ns on / 1,221 ns off, **3 store ops** | `add()`, `add()`, `increment()` |
+
+The token batching is implemented: `CacheVersionStore` reads the global and table version tokens in one
+`getMultiple()` (`VersionSnapshotStore::snapshot()`), which is what takes the database store from 3 to 2
+cache-table statements per first warm read. What remains is `CacheStats::record()`'s three store
+operations on every hit when stats are enabled.
+
+### Event wiring (implemented, with a corrected estimate)
+
+The invalidator used to register one `eloquent.*` wildcard listener, so the dispatcher evaluated a
+wildcard for every model event in the application — including the `retrieved` event fired once per
+hydrated row. It now registers four concrete listeners (`saved`, `deleted`, `restored`,
+`forceDeleted`) per model class, when Eloquent boots that model.
+
+Measured A/B in one process (`tests/Bench/EventTaxProbeTest.php`): dispatching
+`eloquent.retrieved: Workbench\App\Models\Product` costs **924.8 ns with the wildcard wiring and
+754.3 ns with concrete listeners — 170 ns less per row**, i.e. **8.5 µs per 50-row hydration**
+(37.7 µs vs 46.2 µs). The listener count for that event drops from 1 to 0.
+
+This is much smaller than the earlier estimate recorded in this document (`Str::is()` = 736 ns ⇒
+≈37 µs per 50 rows). That estimate multiplied a *standalone* `Str::is()` measurement by the event
+count; inside the dispatcher the pattern is already compiled and the real delta is 170 ns. The write
+path also stopped calling `class_uses_recursive()` per event (**3.4 µs** of a ~31 µs invalidation), and
+writes to models that are not cached no longer bump a token at all. Treat the read-side gain as ~0.5%
+of a cold hit — it is a structural cleanup (no global listener, no per-event closure allocation), not a
+headline number.
 
 ## 4. Launch checklist (from plan/05 + plan/06)
 
@@ -148,6 +295,7 @@ Ops expectations:
 ```bash
 # core
 cd packages/OoMyCache && composer test
+vendor/bin/pest tests/Bench            # package-level hot-path harness → build/bench/*.json
 
 # companion bridge
 cd packages/OoMyCacheFilament && composer test

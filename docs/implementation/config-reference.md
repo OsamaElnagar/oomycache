@@ -94,7 +94,40 @@
 | `tenant.include`, `tenant.user_resolver` | segment composition is resolver-driven; bridge uses `include_user` |
 | `filament.enabled/tenant_keys/panel_keys/flush_after_*` | bridge is opt-in per panel via the plugin; dashboard nav keys are now read (see §3) |
 
-## 5. Validation rules enforced by `oomycache:doctor`
+## 5. Runtime memoization (and how to invalidate it)
+
+The read path memoizes work that cannot change within a request. Every memo below is dropped by
+`QueryCacheEngine::resetRuntimeState()`, which the service provider already binds to
+`Illuminate\Queue\Events\JobProcessing` and Octane's `RequestReceived`/`RequestTerminated` events. In a
+classic PHP-FPM process the engine singleton dies with the request, so no action is needed.
+
+| Memoized | Source | Dropped by | Why it is safe |
+| --- | --- | --- | --- |
+| Per-model resolved options | `oomycache.*` + `model_presets` + `queryCacheOptions()` | `forgetOptions()`, `resetRuntimeState()` | config is read per class, not per query |
+| `isCacheableModel()` result | trait/contract graph + `cache.skip_models` | `forgetOptions()`, `resetRuntimeState()` | trait usage is compile-time; `skip_models` is the only runtime input |
+| `TenantResolver` instance | `tenant.resolver` binding | `resetRuntimeState()` | `resolve()` is still called per query, so panel/tenant switches keep working |
+| Global + table version tokens | version store, read together through one `getMultiple()` (`Contracts\VersionSnapshotStore::snapshot()`) | `resetRuntimeState()`, `flushTable()` (table token), `clear()` (global token) | a token bump during the request also clears the request payload memo |
+| Decoded payloads | `payload.memoize_per_request` | `resetRuntimeState()`, any `flushTable()` | purged on every write, so a read-after-write in one request sees fresh data |
+| Model payload prototypes | payload codec | end of `decode()` | per-decode scope only; one instance per model class, exactly like `Builder::hydrate()` |
+| Resolved cache repository | `store` (or `cache.default`) | `resetRuntimeState()` | a worker that changes the configured store mid-process cannot keep using the previous one |
+
+The invalidation listeners are **not** a per-request memo: they are concrete per-class
+`eloquent.saved|deleted|restored|forceDeleted` listeners registered once per process when a model
+boots. `resetRuntimeState()` deliberately leaves them in place, and a new app instance in the same
+process (Testbench, a swapped dispatcher, Octane reload) re-wires the classes it has seen.
+
+Consequences for operators:
+
+- Changing `oomycache.cache.skip_models` at runtime takes effect after `forgetOptions()` (or
+  `forgetOptions(SomeModel::class)` for a single class). Changing `ttl`, `ttl_jitter`,
+  `cache.*`, `negative*`, `dependencies` and preset options likewise takes effect after
+  `forgetOptions()`.
+- Re-binding `Contracts\TenantResolver` after the engine has already resolved a query needs
+  `resetRuntimeState()` to be observed; mutating the bound resolver's own state does not.
+- `enabled`, `events.*`, `safety.*`, `stats.*` and `prefix`/`version` are read fresh on every use and
+  need no invalidation.
+
+## 6. Validation rules enforced by `oomycache:doctor`
 
 `payload.mode != arrays`, `ttl < 1`, `ttl_jitter` outside `0–0.5`, invalid compression algorithm,
 negative compression/chunk caps, `chunk_bytes/max_chunks < 1`, `stats.sample_rate` outside `(0,1]`,

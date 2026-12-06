@@ -11,7 +11,7 @@
 > [`../../.github/SECURITY.md`](../../.github/SECURITY.md) · [`../../.github/CONTRIBUTING.md`](../../.github/CONTRIBUTING.md) ·
 > [`.github/release.yml`](../../.github/release.yml) · [`.github/workflows/tests.yml`](../../.github/workflows/tests.yml) ·
 > [`.github/workflows/update-changelog.yml`](../../.github/workflows/update-changelog.yml)
-> **Last reviewed:** 2026-11-10.
+> **Last reviewed:** 2026-12-06.
 
 This is the operator runbook: layout assumptions, pre-tag gates, exact tag commands, what the automation
 does, Packagist behaviour, post-release smoke, rollback/yank and security advisories. A release must be
@@ -23,7 +23,7 @@ boring: every step below is either a command or a checkbox.
 
 ```bash
 # 1. CI matrix green on main + dogfood app suite green (section 3)
-# 2. Changelog: ## Unreleased section present and accurate (section 3)
+# 2. Changelog: ## [X.Y.Z] section (or ## Unreleased) present and accurate (section 3)
 # 3. From a clean main checkout of the standalone repo:
 git fetch origin && git checkout main && git pull --ff-only
 composer test                                     # final local gate
@@ -126,7 +126,7 @@ Run from the core package root on the commit that will be tagged:
 | Full local gate | `composer validate --strict` then `composer test` (PHPStan L7 + Pint + 100% type coverage + Pest) | Yes |
 | Dogfood integration | `php artisan test --compact` in the dogfood app (Filament resources/managers/pages/widgets, Livewire front office, tenancy, Redis) | Yes |
 | Cache observability | `php artisan oomycache:status`, `oomycache:bench "App\Models\Product" --limit=50 --samples=3 --json`, `oomycache:prune --dry-run` | Yes |
-| Changelog | `CHANGELOG.md` has an accurate `## Unreleased` section — see the normalization note below | Yes |
+| Changelog | `CHANGELOG.md` has an accurate release section (`## [X.Y.Z]`) or `## Unreleased` — see the heading note below | Yes |
 | Docs & evidence | [`security-review.md`](security-review.md) has no unresolved high/critical finding; [`driver-matrix.md`](driver-matrix.md) is current; all relative doc links resolve | Yes |
 | Install docs | `README.md` install instructions match the versions being tagged (no `@dev` for stable) | Yes |
 | License/metadata | `LICENSE.md` present; `composer.json` has no `version` field (the tag supplies it) | Yes |
@@ -135,10 +135,12 @@ Run from the core package root on the commit that will be tagged:
 QA detail: [`../plan/05-qa-checklist.md`](../plan/05-qa-checklist.md); launch-readiness evidence:
 [`benchmark-and-launch.md`](benchmark-and-launch.md).
 
-**Changelog normalization:** both `CHANGELOG.md` files currently carry a working `## Unreleased`
-heading, so **no edit is needed** (this task's normalization only applies if the heading is missing).
-The release workflow prefers an exact `## [X.Y.Z]` section, falls back to `## Unreleased`, and accepts
-both heading styles. Do not hand-rewrite release notes after publishing: the core
+**Changelog heading — check it, do not assume it exists:** the core `CHANGELOG.md` currently has **no**
+`## Unreleased` heading; its newest section is the last tagged release. A release therefore needs a new
+`## [X.Y.Z] - YYYY-MM-DD` section (or a restored `## Unreleased`) written before tagging — with neither
+heading the release workflow fails validation. Check the bridge changelog the same way. The release
+workflow prefers an exact `## [X.Y.Z]` section, falls back to `## Unreleased`, and accepts both heading
+styles. Do not hand-rewrite release notes after publishing: the core
 [`update-changelog` workflow](../../.github/workflows/update-changelog.yml) promotes the changelog after
 the GitHub Release is published.
 

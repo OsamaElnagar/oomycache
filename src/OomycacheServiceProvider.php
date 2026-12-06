@@ -80,7 +80,11 @@ class OomycacheServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        // Invalidation listeners are concrete per-model listeners, not a global
+        // `eloquent.*` wildcard. Models register themselves when Eloquent boots
+        // them; this wires the classes that booted before this app existed.
         $this->app->make(InvalidationManager::class)->register();
+
         $this->registerStatsListeners();
         $this->registerRuntimeStateResetters();
 
