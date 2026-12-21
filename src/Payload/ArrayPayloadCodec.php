@@ -127,8 +127,8 @@ final class ArrayPayloadCodec implements PayloadCodec
             $collectionClass = $value['__eloquent_collection'];
             $items = [];
 
-            foreach ((array) ($value['items'] ?? []) as $item) {
-                $items[] = $this->denormalize($item, $prototypes);
+            foreach ((array) ($value['items'] ?? []) as $key => $item) {
+                $items[$key] = $this->denormalize($item, $prototypes);
             }
 
             // L2 allow-list: only instantiate a class that actually is an
@@ -146,8 +146,8 @@ final class ArrayPayloadCodec implements PayloadCodec
 
         $items = [];
 
-        foreach ((array) ($value['__collection'] ?? []) as $item) {
-            $items[] = $this->denormalize($item, $prototypes);
+        foreach ((array) ($value['__collection'] ?? []) as $key => $item) {
+            $items[$key] = $this->denormalize($item, $prototypes);
         }
 
         return new Collection($items);

@@ -140,3 +140,18 @@ it('caches empty results when negative caching is enabled', function (): void {
 
     expect(payloadQueryCount(fn () => Product::query()->where('sku', 'NOPE')->get()))->toBe(0);
 });
+
+it('preserves numeric and string keys when decoding collections', function (): void {
+    $codec = new \Oomycache\Oomycache\Payload\ArrayPayloadCodec;
+
+    $numeric = collect([11 => 'أ', 42 => 'ب']);
+    $decodedNumeric = $codec->decode($codec->encode($numeric));
+
+    expect($decodedNumeric)->toBeInstanceOf(\Illuminate\Support\Collection::class)
+        ->and($decodedNumeric->all())->toBe([11 => 'أ', 42 => 'ب']);
+
+    $associative = collect(['farm_a' => 'مزرعة أ', 'farm_b' => 'مزرعة ب']);
+    $decodedAssoc = $codec->decode($codec->encode($associative));
+
+    expect($decodedAssoc->all())->toBe(['farm_a' => 'مزرعة أ', 'farm_b' => 'مزرعة ب']);
+});
